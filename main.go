@@ -5,213 +5,136 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
+	"strings"
 )
 
 const (
-	addr     = "127.0.0.1:8080"
-	markFile = "marks.json"
-	cfgFile  = "config.json"
-	cacheDir = "cache"
+	stockDataFile = "stockData.json"
+	markFile      = "marks.json"
 )
 
-var allowHosts = map[string]bool{
-	"jiuyangongshe.com": true,
-}
-
-type MarkItem struct {
-	Date string `json:"date"`
-	Type string `json:"type"` // bigyang / theme / ice
-}
-
-var markList []MarkItem
-
-type Config struct {
-	Cookie    string `json:"cookie"`
-	UserAgent string `json:"userAgent"`
-}
-
-var cfg Config
-
-func loadConfig() {
-	b, err := os.ReadFile(cfgFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			cfg = Config{
-				Cookie:    "",
-				UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-			}
-			saveConfig()
+func cors(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(http.StatusOK)
 			return
 		}
-		log.Println("load config err:", err)
-		return
+		next(w, r)
 	}
-	_ = json.Unmarshal(b, &cfg)
 }
 
-func saveConfig() {
-	b, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		log.Println("marshal config err:", err)
-		return
-	}
-	_ = os.WriteFile(cfgFile, b, 0644)
-}
-
-func loadMarks() {
-	b, err := os.ReadFile(markFile)
+func loadFile(path string, out interface{}) error {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			markList = []MarkItem{}
-			saveMarks()
-			return
+			return json.Unmarshal([]byte("{}"), out)
 		}
-		log.Println("load marks err:", err)
-		return
+		return err
 	}
-	_ = json.Unmarshal(b, &markList)
+	return json.Unmarshal(b, out)
 }
 
-func saveMarks() {
-	b, err := json.MarshalIndent(markList, "", "  ")
+func saveFile(path string, val interface{}) error {
+	data, err := json.MarshalIndent(val, "", "  ")
 	if err != nil {
-		log.Println("marshal marks err:", err)
-		return
+		return err
 	}
-	_ = os.WriteFile(markFile, b, 0644)
+	return os.WriteFile(path, data, 0644)
 }
 
-func setCORS(h http.Header) {
-	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "*")
+// 日期转换：20261208 → 2026-12-08
+func normalizeDate(s string) string {
+	if len(s) == 8 && strings.Index(s, "-") == -1 {
+		return fmt.Sprintf("%s-%s-%s", s[0:4], s[4:6], s[6:8])
+	}
+	return s
 }
 
 func pingHandler(w http.ResponseWriter, r *http.Request) {
-	setCORS(w.Header())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "board-proxy"})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":      true,
+		"service": "board-proxy",
+	})
 }
 
-func markSaveHandler(w http.ResponseWriter, r *http.Request) {
-	setCORS(w.Header())
-	if r.Method != "POST" {
-		http.Error(w, "only post", 405)
+func loadMarkHandler(w http.ResponseWriter, r *http.Request) {
+	var list []map[string]any
+	err := loadFile(markFile, &list)
+	if err != nil {
+		log.Println("load mark err:", err)
+		http.Error(w, "load mark fail", http.StatusInternalServerError)
 		return
 	}
-	defer r.Body.Close()
-	var list []MarkItem
-	if err := json.NewDecoder(r.Body).Decode(&list); err != nil {
-		http.Error(w, "bad json", 400)
+	// 统一日期格式
+	for _, item := range list {
+		if d, ok := item["date"].(string); ok {
+			item["date"] = normalizeDate(d)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(list)
+}
+
+func saveMarkHandler(w http.ResponseWriter, r *http.Request) {
+	var body []map[string]any
+	err := json.NewDecoder(r.Body).Decode(&body)
+	if err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	markList = list
-	saveMarks()
+	err = saveFile(markFile, body)
+	if err != nil {
+		log.Println("save mark err:", err)
+		http.Error(w, "save mark fail", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
-func markLoadHandler(w http.ResponseWriter, r *http.Request) {
-	setCORS(w.Header())
+func loadDataHandler(w http.ResponseWriter, r *http.Request) {
+	var data map[string]any
+	err := loadFile(stockDataFile, &data)
+	if err != nil {
+		log.Println("load data err:", err)
+		http.Error(w, "load data fail", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(markList)
+	_ = json.NewEncoder(w).Encode(data)
 }
 
-func proxyHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		setCORS(w.Header())
-		w.WriteHeader(204)
+func saveDataHandler(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	err := json.NewDecoder(r.Body).Decode(&body)
+	if err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	targetRaw := r.URL.Query().Get("target")
-	if targetRaw == "" {
-		http.Error(w, "missing target param", 400)
+	err = saveFile(stockDataFile, body)
+	if err != nil {
+		log.Println("save data err:", err)
+		http.Error(w, "save data fail", http.StatusInternalServerError)
 		return
 	}
-	target, err := url.Parse(targetRaw)
-	if err != nil || !allowHosts[target.Host] {
-		http.Error(w, "forbidden host", 403)
-		return
-	}
-
-	rp := httputil.NewSingleHostReverseProxy(target)
-	origDirector := rp.Director
-	rp.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Header.Set("User-Agent", cfg.UserAgent)
-		req.Header.Set("Cookie", cfg.Cookie)
-	}
-	rp.ModifyResponse = func(resp *http.Response) error {
-		setCORS(resp.Header)
-		return nil
-	}
-	setCORS(w.Header())
-	rp.ServeHTTP(w, r)
-}
-
-func configPageHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "POST" {
-		err := r.ParseForm()
-		if err != nil {
-			http.Error(w, "parse form fail", 400)
-			return
-		}
-		cfg.Cookie = r.FormValue("cookie")
-		cfg.UserAgent = r.FormValue("ua")
-		saveConfig()
-		fmt.Fprintf(w, `<p style="color:green">✅ 保存成功</p><a href="/config">返回</a>`)
-		return
-	}
-
-	html := `
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>代理配置</title>
-<style>
-body{font-family:system-ui;padding:20px;max-width:900px;margin:0 auto}
-textarea{width:100%;height:180px;padding:8px;box-sizing:border-box}
-input{width:100%;padding:8px;box-sizing:border-box}
-button{margin-top:10px;padding:8px 16px}
-</style>
-</head>
-<body>
-<h3>韭研公社代理配置</h3>
-<form method="post">
-<label>Cookie：</label><br>
-<textarea name="cookie">%s</textarea><br><br>
-<label>User-Agent：</label><br>
-<input name="ua" value="%s"><br>
-<button type="submit">保存</button>
-</form>
-</body>
-</html>
-`
-	fmt.Fprintf(w, html, cfg.Cookie, cfg.UserAgent)
-}
-
-func initDir() {
-	_ = os.MkdirAll(cacheDir, 0755)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
 func main() {
-	initDir()
-	loadConfig()
-	loadMarks()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/ping", cors(pingHandler))
+	mux.HandleFunc("GET /api/mark/load", cors(loadMarkHandler))
+	mux.HandleFunc("POST /api/mark/save", cors(saveMarkHandler))
+	mux.HandleFunc("GET /api/data/load", cors(loadDataHandler))
+	mux.HandleFunc("POST /api/data/save", cors(saveDataHandler))
 
-	http.HandleFunc("/api/ping", pingHandler)
-	http.HandleFunc("/api/mark/save", markSaveHandler)
-	http.HandleFunc("/api/mark/load", markLoadHandler)
-	http.HandleFunc("/proxy", proxyHandler)
-	http.HandleFunc("/config", configPageHandler)
-
-	log.Println("service running on", addr)
-	log.Println("config page: http://127.0.0.1:8080/config")
-	log.Println("proxy route: /proxy?target=xxx")
-	log.Println("mark file:", markFile)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	addr := "127.0.0.1:8080"
+	log.Println("server start on", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
 }
