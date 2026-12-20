@@ -2,18 +2,18 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"strings"
 )
 
+// 与看板前端约定的本地文件
 const (
-	stockDataFile = "stockData.json"
-	markFile      = "marks.json"
+	stockFile = "stockData.json"
+	markFile  = "marks.json"
 )
 
+// 跨域中间件：允许本地页面访问本机服务
 func cors(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -27,114 +27,90 @@ func cors(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func loadFile(path string, out interface{}) error {
+// 读取数组文件；文件不存在或为空时返回空数组，不报错
+func loadArray(path string) []json.RawMessage {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return json.Unmarshal([]byte("{}"), out)
-		}
-		return err
+		return []json.RawMessage{}
 	}
-	return json.Unmarshal(b, out)
+	var arr []json.RawMessage
+	if err := json.Unmarshal(b, &arr); err != nil {
+		return []json.RawMessage{}
+	}
+	return arr
 }
 
-func saveFile(path string, val interface{}) error {
-	data, err := json.MarshalIndent(val, "", "  ")
+// 写入数组文件
+func saveArray(path string, arr []json.RawMessage) error {
+	if arr == nil {
+		arr = []json.RawMessage{}
+	}
+	b, err := json.MarshalIndent(arr, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return os.WriteFile(path, b, 0644)
 }
 
-// 日期转换：20261208 → 2026-12-08
-func normalizeDate(s string) string {
-	if len(s) == 8 && strings.Index(s, "-") == -1 {
-		return fmt.Sprintf("%s-%s-%s", s[0:4], s[4:6], s[6:8])
-	}
-	return s
+func writeJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
+// GET /api/ping —— 看板在线探测用
 func pingHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":      true,
-		"service": "board-proxy",
-	})
+	writeJSON(w, map[string]any{"ok": true, "service": "board-proxy"})
 }
 
-func loadMarkHandler(w http.ResponseWriter, r *http.Request) {
-	var list []map[string]any
-	err := loadFile(markFile, &list)
-	if err != nil {
-		log.Println("load mark err:", err)
-		http.Error(w, "load mark fail", http.StatusInternalServerError)
-		return
-	}
-	// 统一日期格式
-	for _, item := range list {
-		if d, ok := item["date"].(string); ok {
-			item["date"] = normalizeDate(d)
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(list)
+// GET /api/stock —— 读取行情缓存（数组）
+func loadStockHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, loadArray(stockFile))
 }
 
-func saveMarkHandler(w http.ResponseWriter, r *http.Request) {
-	var body []map[string]any
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if err != nil {
+// POST /api/stock —— 保存行情缓存（数组）
+func saveStockHandler(w http.ResponseWriter, r *http.Request) {
+	var arr []json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&arr); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	err = saveFile(markFile, body)
-	if err != nil {
+	if err := saveArray(stockFile, arr); err != nil {
+		log.Println("save stock err:", err)
+		http.Error(w, "save fail", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// GET /api/marks —— 读取日期标记（数组）
+func loadMarkHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, loadArray(markFile))
+}
+
+// POST /api/marks —— 保存日期标记（数组）
+func saveMarkHandler(w http.ResponseWriter, r *http.Request) {
+	var arr []json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&arr); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if err := saveArray(markFile, arr); err != nil {
 		log.Println("save mark err:", err)
 		http.Error(w, "save mark fail", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-}
-
-func loadDataHandler(w http.ResponseWriter, r *http.Request) {
-	var data map[string]any
-	err := loadFile(stockDataFile, &data)
-	if err != nil {
-		log.Println("load data err:", err)
-		http.Error(w, "load data fail", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(data)
-}
-
-func saveDataHandler(w http.ResponseWriter, r *http.Request) {
-	var body map[string]any
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
-		return
-	}
-	err = saveFile(stockDataFile, body)
-	if err != nil {
-		log.Println("save data err:", err)
-		http.Error(w, "save data fail", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/ping", cors(pingHandler))
-	mux.HandleFunc("GET /api/mark/load", cors(loadMarkHandler))
-	mux.HandleFunc("POST /api/mark/save", cors(saveMarkHandler))
-	mux.HandleFunc("GET /api/data/load", cors(loadDataHandler))
-	mux.HandleFunc("POST /api/data/save", cors(saveDataHandler))
+	mux.HandleFunc("GET /api/stock", cors(loadStockHandler))
+	mux.HandleFunc("POST /api/stock", cors(saveStockHandler))
+	mux.HandleFunc("GET /api/marks", cors(loadMarkHandler))
+	mux.HandleFunc("POST /api/marks", cors(saveMarkHandler))
 
 	addr := "127.0.0.1:8080"
-	log.Println("server start on", addr)
+	log.Println("board-proxy server start on", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
